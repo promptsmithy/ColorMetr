@@ -1,0 +1,31 @@
+# Publishes a tested draft as GitHub's own bot, so that no personal account is
+# shown as the publisher. Started by scripts/publish.sh.
+name: Publish
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft to publish, such as v1.0.0
+        required: true
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Get the draft
+        run: |
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || { echo "There is no draft $TAG"; exit 1; }
+          mkdir files
+          gh release download "$TAG" --dir files --pattern "ColorMetr-*" --pattern SHA256SUMS.txt
+          (cd files && sha256sum -c SHA256SUMS.txt)
+          gh release view "$TAG" --json body --jq .body >notes.md
+      - name: Publish the same files
+        run: |
+          gh release delete "$TAG" --yes
+          gh release create "$TAG" files/* --title "ColorMetr ${TAG#v}" --notes-file notes.md --target "$GITHUB_SHA" --latest

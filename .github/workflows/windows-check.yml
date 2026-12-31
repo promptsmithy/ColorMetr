@@ -1,0 +1,232 @@
+# Runs a draft release on real Windows machines before it is published. The
+# tests are built elsewhere, see scripts/draft.sh, because that takes minutes here.
+# The parts run at the same time, and each ends as soon as it has its answer.
+name: Windows check
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release or draft to test, such as v0.1.0
+        required: true
+permissions:
+  contents: write # only this can see drafts
+jobs:
+  check:
+    name: ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, open, graphics, update, helper, calibrate, match]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Get the app and its tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern "*.exe" --pattern "windows-tests.zip"
+          if (-not $?) { throw "The draft could not be downloaded" }
+          Move-Item ColorMetr-*.exe ColorMetr.exe
+          @'
+          $ErrorActionPreference = "Stop"
+          $exe = "$PWD\ColorMetr.exe"
+          $log = "$env:APPDATA\ColorMetr\ColorMetr-log.txt"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $i.Save("$PWD\$name.png")
+          }
+          # Takes a picture every 3 seconds until the log says that it is done.
+          function Until($process, $text, $name) {
+            foreach ($s in 1..40) {
+              Start-Sleep 3; Shot ("$name-{0:d2}" -f $s)
+              if ($process.HasExited) { throw "The app closed itself: $($process.ExitCode)" }
+              if (Select-String $text $log -Quiet) { Start-Sleep 3; Shot "$name-end"; return }
+            }
+            throw "It did not finish"
+          }
+          '@ | Set-Content helpers.ps1
+      - name: Run the tests
+        if: matrix.part == 'tests'
+        run: |
+          Expand-Archive windows-tests.zip tests
+          $all = Get-ChildItem tests/*.exe
+          if ($all.Count -lt 4) { throw "Tests are missing" }
+          foreach ($t in $all) {
+            "== $($t.Name)"
+            & $t.FullName --nocapture 2>&1 | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "$($t.Name) failed" }
+          }
+      - name: Open it, apply corrections and send a log
+        if: matrix.part == 'open'
+        run: |
+          . ./helpers.ps1
+          $a = Start-Process $exe -ArgumentList "--apply" -PassThru -Wait
+          if ($a.ExitCode -ne 0) { throw "--apply failed: $($a.ExitCode)" }
+          $h = Start-Process $exe -PassThru
+          Start-Sleep 8; Shot "1-home"
+          Start-Sleep 6
+          $here = @($h.Modules | Where-Object { $_.FileName -notlike "$env:windir\*" -and $_.FileName -ne $exe })
+          if ($here) { throw "Loaded from elsewhere: $($here.FileName)" }
+          if ($h.HasExited) { throw "The app closed itself: $($h.ExitCode)" }
+          Stop-Process $h
+          # With a throwaway code: this machine is deleted after the run.
+          $l = Start-Process $exe -ArgumentList "--send-log" -PassThru -Wait
+          if ($l.ExitCode -ne 0) { throw "--send-log failed" }
+      - name: False system files next to it are ignored
+        if: matrix.part == 'open'
+        run: |
+          . ./helpers.ps1
+          $dlls = "dxva2", "dxgi", "opengl32", "mscms", "iphlpapi", "dwmapi", "uxtheme", "bcryptprimitives",
+            "d3d12", "d3dcompiler_47", "dxcompiler", "dcomp", "shcore"
+          foreach ($d in $dlls) { Set-Content "$d.dll" "not a library" }
+          $h = Start-Process $exe -PassThru
+          Start-Sleep 8; Shot "2-false-files"
+          if ($h.HasExited) { throw "A false file was used: $($h.ExitCode)" }
+          $h.Refresh()
+          if ($h.MainWindowHandle -eq 0) { throw "There is no window" }
+          Stop-Process $h
+          foreach ($d in $dlls) { Remove-Item "$d.dll" }
+      - name: Open it with every graphics system, to compare the memory
+        if: matrix.part == 'graphics'
+        run: |
+          . ./helpers.ps1
+          $env:WGPU_BACKEND = "dx12,vulkan,gl"
+          $g = Start-Process $exe -PassThru
+          Start-Sleep 14
+          if ($g.HasExited) { throw "The app closed itself: $($g.ExitCode)" }
+          Stop-Process $g
+      - name: Only one copy opens, also after an update
+        if: matrix.part == 'update'
+        run: |
+          . ./helpers.ps1
+          $a = Start-Process $exe -PassThru; $b = Start-Process $exe -PassThru
+          Start-Sleep 8
+          $open = @($a, $b | Where-Object { -not $_.HasExited })
+          if ($open.Count -ne 1) { throw "$($open.Count) copies are open" }
+          # An update starts the new version just before the old one closes.
+          Copy-Item $exe "$exe.old"
+          $u = Start-Process $exe -ArgumentList "--updated", "`"$exe.old`"" -PassThru
+          Start-Sleep 3; Stop-Process $open[0]; Start-Sleep 5; Shot "1-updated"
+          if ($u.HasExited) { throw "The updated app did not open" }
+          if (Test-Path "$exe.old") { throw "The previous version was not removed" }
+          Stop-Process $u
+      - name: The helper keeps corrections on
+        if: matrix.part == 'helper'
+        run: |
+          . ./helpers.ps1
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class W {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct D {
+              public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Text; public int Flags;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key; }
+            [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string n, int i, ref D d, int f);
+            [DllImport("user32")] static extern IntPtr GetDC(IntPtr w);
+            [DllImport("gdi32")] static extern bool GetDeviceGammaRamp(IntPtr dc, ushort[] r);
+            [DllImport("gdi32")] static extern bool SetDeviceGammaRamp(IntPtr dc, ushort[] r);
+            [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32")] public static extern int GetGuiResources(IntPtr process, int kind);
+            [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how);
+            [DllImport("user32")] public static extern bool IsIconic(IntPtr w);
+            [DllImport("user32")] public static extern bool PostMessage(IntPtr w, int m, IntPtr a, IntPtr b);
+            public static string Monitor() {
+              for (int i = 0; ; i++) {
+                D c = new D(); c.cb = Marshal.SizeOf(c);
+                if (!EnumDisplayDevices(null, i, ref c, 0)) return null;
+                if ((c.Flags & 1) == 0) continue;
+                D m = new D(); m.cb = Marshal.SizeOf(m);
+                return EnumDisplayDevices(c.Name, 0, ref m, 1) ? m.Id : c.Name; } }
+            // Full red of the table; 65535 or a little less when nothing is corrected.
+            public static int Red() { var r = new ushort[768]; GetDeviceGammaRamp(GetDC(IntPtr.Zero), r); return r[255]; }
+            public static void Reset() {
+              var r = new ushort[768]; for (int i = 0; i < 768; i++) r[i] = (ushort)(i % 256 * 257);
+              SetDeviceGammaRamp(GetDC(IntPtr.Zero), r); } }
+          '@
+          $plain = 0..255 | ForEach-Object { $_ * 257 }
+          $red = $plain | ForEach-Object { [int]($_ * 0.8) }
+          $one = @{ ramp = @($red, $plain, $plain); base = @($plain, $plain, $plain); on = $true }
+          New-Item -Force -ItemType Directory "$env:APPDATA\ColorMetr" | Out-Null
+          @{ [W]::Monitor() = $one } | ConvertTo-Json -Depth 5 | Set-Content "$env:APPDATA\ColorMetr\calibration.json"
+          function Corrected($when) {
+            foreach ($i in 1..40) { if ([W]::Red() -lt 60000) { "$when`: corrected"; return }; Start-Sleep -Milliseconds 250 }
+            throw "$when`: not corrected, red is $([W]::Red())"
+          }
+          $h = Start-Process $exe -ArgumentList "--tray" -PassThru
+          Corrected "after the start"
+          Start-Sleep 5; [W]::Reset(); Corrected "after a reset"
+          if (-not (Select-String "icon shown: Some\(true\)" $log -Quiet)) { throw "There is no icon" }
+          "memory: $([int]((Get-Process -Id $h.Id).PrivateMemorySize64 / 1MB)) MB"
+          # A plain $null would become an empty title.
+          $w = [W]::FindWindow("ColorMetr-helper", [NullString]::Value)
+          if ($w -eq [IntPtr]::Zero) { throw "The helper has no window" }
+          [W]::PostMessage($w, 0x8001, 0, 0x205) | Out-Null # a right click on the icon
+          Start-Sleep 1; Shot "1-menu"
+          [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
+          # Opening the menu over and over must not cost anything.
+          function Use { $p = Get-Process -Id $h.Id; [pscustomobject]@{
+            Handles = $p.HandleCount; Menus = [W]::GetGuiResources($p.Handle, 1); Drawing = [W]::GetGuiResources($p.Handle, 0)
+            KB = [int]($p.PrivateMemorySize64 / 1KB) } }
+          function Menu($times) { foreach ($i in 1..$times) {
+            [W]::PostMessage($w, 0x8001, 0, 0x205) | Out-Null; Start-Sleep -Milliseconds 60
+            # WM_CANCELMODE closes a menu.
+            [W]::PostMessage($w, 0x1F, 0, 0) | Out-Null; Start-Sleep -Milliseconds 30 } }
+          Menu 40; Start-Sleep 1; $before = Use; Menu 250; Start-Sleep 1; $after = Use
+          $before, $after | Format-Table | Out-String
+          if ($after.Handles - $before.Handles -gt 10 -or $after.Menus - $before.Menus -gt 5 -or
+            $after.Drawing - $before.Drawing -gt 5 -or $after.KB - $before.KB -gt 500) { throw "The helper grows" }
+          # It stays out of the way of the window, and only one runs.
+          $second = Start-Process $exe -ArgumentList "--tray" -PassThru
+          $m = Start-Process $exe -PassThru; Start-Sleep 8
+          if (-not $second.HasExited) { throw "Two helpers are running" }
+          if ($h.HasExited -or $m.HasExited) { throw "The helper or the window closed itself" }
+          # A click on the icon brings the open window back, without another copy.
+          $main = [W]::FindWindow("Window Class", "ColorMetr")
+          [W]::ShowWindow($main, 6) | Out-Null; Start-Sleep 1
+          if (-not [W]::IsIconic($main)) { throw "The window was not minimised" }
+          [W]::PostMessage($w, 0x8001, 0, 0x202) | Out-Null
+          Start-Sleep -Milliseconds 700
+          if ([W]::IsIconic($main)) { throw "The click did not bring the window back" }
+          if (@(Get-Process ColorMetr).Count -ne 2) { throw "The click started another copy" }
+          [W]::PostMessage($w, 0x8001, 0, 0x205) | Out-Null
+          Start-Sleep 1; Shot "2-menu-while-open"
+          [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
+          # Opening it again while it is still closing must work too.
+          [W]::PostMessage($main, 0x10, 0, 0) | Out-Null; Start-Sleep -Milliseconds 100
+          $n = Start-Process $exe -PassThru; Start-Sleep 7
+          if (-not $m.HasExited) { throw "The window did not close" }
+          if ($n.HasExited) { throw "It did not open again" }
+          Stop-Process $n
+          [W]::PostMessage($w, 0x10, 0, 0) | Out-Null
+          if (-not $h.WaitForExit(5000)) { throw "The helper did not close" }
+      - name: Run the demo calibration
+        if: matrix.part == 'calibrate'
+        run: |
+          . ./helpers.ps1
+          $p = Start-Process $exe -ArgumentList "--demo", "--start", "--compare" -PassThru
+          Until $p "finished: before" "2-demo"
+          Stop-Process $p
+      - name: Run the demo of matching
+        if: matrix.part == 'match'
+        run: |
+          . ./helpers.ps1
+          $m = Start-Process $exe -ArgumentList "--demo", "--match" -PassThru
+          Until $m "brightness matched" "3-match"
+          Stop-Process $m
+      - name: Show the app's log
+        if: always() && matrix.part != 'tests'
+        run: Get-Content "$env:APPDATA\ColorMetr\ColorMetr-log.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && matrix.part != 'tests' && matrix.part != 'graphics'
+        with:
+          name: screenshots-${{ matrix.part }}
+          path: "*.png"
+          retention-days: 3

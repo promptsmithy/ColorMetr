@@ -1,0 +1,18 @@
+/target
+/dist
+.DS_Store
+# Never commit signing material, credentials or local configuration
+*.p12
+*.p8
+*.pfx
+*.pem
+*.key
+*.cer
+*.crt
+*.mobileprovision
+*.provisionprofile
+*.keychain*
+.env
+.env.*
+*.xcuserstate
+xcuserdata/

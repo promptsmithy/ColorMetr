@@ -1,0 +1,36 @@
+{
+  "name": "ColorMetr",
+  "subtitle": "Calibrate a Windows display with your iPhone camera.",
+  "website": "https://github.com/promptsmithy/ColorMetr",
+  "iconURL": "https://raw.githubusercontent.com/promptsmithy/ColorMetr/main/assets/icon.png",
+  "apps": [
+    {
+      "name": "ColorMetr",
+      "bundleIdentifier": "app.colormetr.ios",
+      "developerName": "The ColorMetr authors",
+      "subtitle": "Calibrate a Windows display with your iPhone camera.",
+      "localizedDescription": "Measures the colours of your display while ColorMetr on your Windows PC corrects them. Needs the free Windows app on the same Wi-Fi.",
+      "iconURL": "https://raw.githubusercontent.com/promptsmithy/ColorMetr/main/assets/icon.png",
+      "category": "utilities",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "ColorMetr uses the camera to scan the pairing code and measure your display.",
+          "NSLocalNetworkUsageDescription": "ColorMetr connects to the ColorMetr app on your PC to calibrate its display."
+        }
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "1.0.0",
+          "date": "2026-12-31T14:25:09Z",
+          "localizedDescription": "The first full version, with a steadier connection to the PC.",
+          "downloadURL": "https://github.com/promptsmithy/ColorMetr/releases/download/v1.0.0/ColorMetr-1.0.0-unsigned.ipa",
+          "size": 455945,
+          "sha256": "3b078ac6440dc091ca04b0edca80452148a6c29f07286a8a50ae9768e05daf2a",
+          "minOSVersion": "16.0"
+        }
+      ]
+    }
+  ]
+}
